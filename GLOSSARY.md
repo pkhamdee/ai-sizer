@@ -178,6 +178,10 @@ _Avoid_: Baseline, default calculation
 An Optimization's effect size that is chosen rather than derived from GPU and Model specs.
 _Avoid_: Guess, heuristic
 
+**Growth Plan**:
+The same Sizing repeated year by year with the load growing at a set rate, on the GPU types chosen for year 1, showing when hardware is added and what each year costs.
+_Avoid_: Roadmap, forecast, scaling plan
+
 **Scenario**:
 A saved Sizing, kept with the figures it produced, so options (another GPU, Model or set of Optimizations) can be compared side by side and reopened exactly.
 _Avoid_: Option, version, quote

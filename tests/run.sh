@@ -19,7 +19,9 @@ echo "== pages render without missing values"
 for h in '' '#mode=both' '#mode=train&tmethod=full&model=llama33-70b&gpu=h100' '#mode=embed&model=bge-m3' \
          '#mode=rerank&model=bge-reranker-v2-m3&eitems=20&elat=500' '#gpu=b300&model=kimi-k31&users=4000' \
          '#gpu=h100&model=qwen35-4b&users=50&share=mig' '#gpu=h100&curr=THB&fx=33&cprice=80' \
-         '#n=3&gpu=h100&red=1&share=mig&1.mode=embed&1.model=bge-m3&2.mode=rerank&2.model=bge-reranker-v2-m3'; do
+         '#n=3&gpu=h100&red=1&share=mig&1.mode=embed&1.model=bge-m3&2.mode=rerank&2.model=bge-reranker-v2-m3' \
+         '#gpu=h100&model=llama33-70b&grow=50&gyrs=4&red=1' \
+         '#gpu=h100&model=llama33-70b&apiIn=0.2&apiOut=0.6' '#gpu=h100&model=gemma4-31b' '#gpu=h100&model=llama33-70b&rpd=2000' '#n=3&gpu=h100&1.mode=embed&1.model=bge-m3&2.mode=train&grow=100&gyrs=3'; do
   run node tests/render.js "$page" "$h"
 done
 
