@@ -64,7 +64,7 @@ button {
 }
 button:hover { border-color: var(--accent); color: var(--accent); }
 button:active { background: var(--accent-soft); }
-button:disabled { opacity: .55; cursor: default; }
+button:disabled, input:disabled { opacity: .55; cursor: default; }
 
 /* ---------- app bar ---------- */
 header.top {
@@ -456,6 +456,12 @@ h3.optgroup + .opt { border-top: 0; }
           <div class="err" id="conc-err"></div>
         </div>
       </div>
+      <div class="field">
+        <label for="rps">Requests per second <small>(peak, optional)</small></label>
+        <input type="number" id="rps" min="0.001" step="any" placeholder="from users and ratio">
+        <div class="err" id="rps-err"></div>
+        <p class="hint">If you know the peak request rate, enter it: it replaces the Concurrency Ratio, and longer output then raises Concurrent Requests.</p>
+      </div>
       <div class="derived" id="derivedLoad"></div>
     </fieldset>
 
@@ -841,6 +847,8 @@ const K = {
   TP_SYNC_MS: 0.0225,         // ASSUMED per-layer synchronisation cost per doubling of tensor-parallel GPUs
   TP_SCALING: 0.90,           // bandwidth/compute scaling efficiency per doubling of GPUs
   BASE_TTFT_S: 0.01,          // tokenisation + scheduling floor on TTFT
+  BURST_PROMPTS: 2,           // ASSUMED prompts that may arrive together and must all still meet the TTFT target
+  MAX_REPLICAS: 65536,        // stop searching for a request rate beyond this many Replicas
   MAX_BATCH: 512,             // engine cap on requests per Replica
   TP_SIZES: [1, 2, 4, 8],     // allowed tensor-parallel widths
   PP_SIZES: [1, 2, 3, 4, 6, 8, 16],  // allowed pipeline-parallel stage counts
@@ -1237,9 +1245,15 @@ const layoutName = L => L.frac < 1 ? "1/" + L.slices + " GPU" : (L.tp > 1 ? "TP 
 /* How long one response takes at exactly the Latency Targets. Concurrent Requests ÷ this is
  * the request rate the cluster is sized for, whatever hardware is chosen. */
 const requestSeconds = inp => inp.ttftTarget + inp.outTok * inp.tpotTarget;
+/* The load fields for a given request rate (rps): the requests in flight follow from how long
+ * each response takes, so longer output raises them. */
+const atRate = (inp, rps) => ({ rps, concurrent: Math.max(1, Math.ceil(rps * requestSeconds(inp) - 1e-9)) });
+/* The load fields for a share or multiple f of the load, whichever way it was entered. */
+const scaleLoad = (inp, f) => inp.rps ? atRate(inp, inp.rps * f) : { concurrent: Math.max(1, Math.ceil(inp.concurrent * f - 1e-9)) };
 
-/* Latency of one Replica with layout L serving a batch of B requests. Times in seconds. */
-function perf(model, gpu, L, B, inp) {
+/* Latency of one Replica with layout L serving a batch of B requests. Times in seconds.
+ * arrival: requests per second reaching this Replica; without it, the rate that keeps B in flight. */
+function perf(model, gpu, L, B, inp, arrival) {
   const cal = Object.assign({ decode: 1, prefill: 1 }, CALIBRATION[model.id + "|" + gpu.id]);
   const lg = Math.log2(L.tp);
   // Speed comes from the tensor-parallel width and the GPU share; pipeline stages run in
@@ -1266,25 +1280,30 @@ function perf(model, gpu, L, B, inp) {
   // that keeps B in flight when a response takes as long as the Latency Targets allow, so the
   // load does not grow just because the hardware is faster. `busy` is the share of the
   // Replica's time that prefill takes; decode and a new request's own prefill get the rest.
-  const busy = Math.min(0.999, B * prefill / requestSeconds(inp));
+  const busy = Math.min(0.999, arrival === undefined ? B * prefill / requestSeconds(inp) : arrival * prefill);
   return { tpot: step / (1 - busy), ttft: K.BASE_TTFT_S + step + prefill / (1 - busy), step, prefill };
 }
 
 /* Size one GPU type for the workload. Returns a Recommendation or an Infeasible reason.
- * inp: { model, bpp, concurrent, headroomPct, redundancy, inTok, outTok, ttftTarget (s),
+ * inp: { model, bpp, concurrent, rps (optional; then concurrent comes from atRate), headroomPct, redundancy, inTok, outTok, ttftTarget (s),
  *        tpotTarget (s), gpusPerNode (number|null), parallel (auto|tp|pp), sharing (none|mig|timeslice) } */
 function sizeOne(inp, gpu) {
   const model = inp.model;
   const gpn = inp.gpusPerNode || gpu.node.gpus;
   const weightsGB = model.paramsB * inp.bpp;
   const kvReq = kvGBPerRequest(model, inp.inTok + inp.outTok, inp);
-  const demand = Math.max(1, Math.ceil(inp.concurrent * (inp.queueFactor || 1) * (1 + inp.headroomPct / 100)));
+  const margin = (inp.queueFactor || 1) * (1 + inp.headroomPct / 100);
+  // With a request rate, prompts arrive at exactly that rate. Going through whole Concurrent
+  // Requests instead would round it, and longer output could again seem to need fewer GPUs.
+  const rate = inp.rps ? inp.rps * margin : 0;
+  const arrivalAt = n => rate ? rate / n : undefined;        // per Replica, spread over n
+  const demand = rate ? atRate(inp, rate).concurrent : Math.max(1, Math.ceil(inp.concurrent * margin));
   // A Cached Prefix common to all requests can be stored once per Replica instead of per request.
   const kvShared = inp.sharedKv ? kvGBPerRequest(model, inp.inTok * (inp.cachedPct || 0) / 100, inp) : 0;
   const fixedGB = weightsGB + kvShared + (inp.specDecode ? K.SPEC_DRAFT_GB : 0);
   const ok = p => p.tpot <= inp.tpotTarget && p.ttft <= inp.ttftTarget;
 
-  let best = null, fits = false, latencyFail = null, maxUsable = 0, smallest = Infinity;
+  let best = null, fits = false, latencyFail = null, maxUsable = 0, smallest = Infinity, noBurst = Infinity;
   for (const L of layouts(inp, gpu, gpn)) {
     const usable = L.g * gpu.vram * (1 - K.VRAM_OVERHEAD);
     maxUsable = Math.max(maxUsable, usable);
@@ -1293,31 +1312,51 @@ function sizeOne(inp, gpu) {
     fits = true;
     const cap = Math.min(memBatch, K.MAX_BATCH);
     const p1 = perf(model, gpu, L, 1, inp);
-    if (!ok(p1)) { if (!latencyFail || p1.tpot < latencyFail.p.tpot) latencyFail = { L, p: p1 }; continue; }
+    // Fewest Replicas that carry the request rate, each with its share of prompts and requests in flight.
+    let byRate = 0;
+    if (rate) {
+      const carries = n => { const b = Math.ceil(demand / n); return b <= cap && ok(perf(model, gpu, L, b, inp, rate / n)); };
+      let hi = 1;
+      while (hi < K.MAX_REPLICAS && !carries(hi)) hi *= 2;
+      if (carries(hi)) { let lo = Math.floor(hi / 2); while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (carries(mid)) hi = mid; else lo = mid; } byRate = hi; }
+    }
+    if (rate ? !byRate : !ok(p1)) { if (!latencyFail || p1.tpot < latencyFail.p.tpot) latencyFail = { L, p: p1 }; continue; }
     smallest = Math.min(smallest, Math.ceil(L.g - 1e-9));    // fewest GPUs that can serve even one request
     let lo = 1, hi = cap;                       // largest batch meeting both targets
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
       if (ok(perf(model, gpu, L, mid, inp))) lo = mid; else hi = mid - 1;
     }
-    const batch = lo;
+    const batch = Math.max(lo, byRate ? Math.ceil(demand / byRate) : 1);
     let binding;
-    if (batch === memBatch) binding = "VRAM";
+    if (byRate > 1) {                           // what one Replica fewer would run into
+      const b = Math.ceil(demand / (byRate - 1));
+      binding = b > memBatch ? "VRAM" : b > K.MAX_BATCH ? "Batch limit"
+        : perf(model, gpu, L, b, inp, rate / (byRate - 1)).tpot > inp.tpotTarget ? "TPOT" : "TTFT";
+    } else if (batch === memBatch) binding = "VRAM";
     else if (batch === K.MAX_BATCH) binding = "Batch limit";
     else {
       const next = perf(model, gpu, L, batch + 1, inp);
       binding = next.tpot > inp.tpotTarget ? "TPOT" : "TTFT";
     }
-    const replicas = Math.ceil(demand / batch);
+    // Average load hides prompts that arrive together: on one Replica the last waits for the
+    // others' prefill, however long the output is. If that misses the TTFT target, spread them
+    // over more Replicas. Dedicated prefill Replicas already allow for a queue.
+    const burst = Math.min(K.BURST_PROMPTS, inp.concurrent), byLoad = byRate || Math.ceil(demand / batch);
+    const burstTtft = n => { const p = perf(model, gpu, L, Math.min(batch, Math.ceil(demand / n)), inp); return K.BASE_TTFT_S + p.step + Math.ceil(burst / n) * p.prefill; };
+    let replicas = byLoad;
+    while (!inp.disagg && replicas < burst && burstTtft(replicas) > inp.ttftTarget) replicas++;
+    if (replicas > byLoad) binding = "TTFT";
     let prefillReplicas = 0;
     if (inp.disagg) {
       const pb = perf(model, gpu, L, batch, inp);
-      prefillReplicas = Math.ceil(demand / requestSeconds(inp) * pb.prefill / K.DISAGG_UTIL);
+      prefillReplicas = Math.ceil((rate || demand / requestSeconds(inp)) * pb.prefill / K.DISAGG_UTIL);
     }
     const all = replicas + prefillReplicas;
     const used = all * L.g;                                  // GPU-equivalents actually occupied
     const gpus = Math.ceil(used - 1e-9);                     // physical GPUs
     const nodes = L.g > gpn ? all * L.g / gpn : L.frac < 1 ? Math.ceil(gpus / gpn) : Math.ceil(all / Math.floor(gpn / L.g));
+    noBurst = Math.min(noBurst, Math.ceil((byLoad + prefillReplicas) * L.g - 1e-9));
     const cand = { L, batch, memBatch, binding, replicas, prefillReplicas, used, gpus, nodes, usable };
     // Fewest GPUs, then fewest Nodes, then least of a GPU occupied, then the most spare
     // capacity for the same hardware, then the simplest layout.
@@ -1344,10 +1383,13 @@ function sizeOne(inp, gpu) {
   // Estimated latency at design load (Concurrent Requests + Headroom, spread over Replicas).
   const L = best.L;
   const opBatch = Math.min(best.batch, Math.ceil(demand / best.replicas));
-  const op = perf(model, gpu, L, opBatch, inp);
-  const full = perf(model, gpu, L, best.batch, inp);
+  const op = perf(model, gpu, L, opBatch, inp, arrivalAt(best.replicas));
+  const full = best.batch > opBatch ? perf(model, gpu, L, best.batch, inp) : op;
   // "Minimum footprint" means the GPUs are there to fit the Model, not to carry the load.
   if (best.gpus <= smallest && opBatch < best.batch) best.binding = "Minimum footprint";
+  // Fewer GPUs would carry the average load, but not prompts that arrive together.
+  const burstBound = best.gpus > noBurst;
+  if (burstBound) best.binding = "TTFT";
 
   const redundancyGpus = inp.redundancy ? Math.min(gpn, best.gpus) : 0;
   const totalGpus = best.gpus + redundancyGpus;
@@ -1355,7 +1397,7 @@ function sizeOne(inp, gpu) {
   const reqDuration = op.ttft + inp.outTok * op.tpot;
   // Queueing at peak: requests beyond the sized capacity wait about half a response for a slot.
   const queueWait = inp.queueFactor ? (1 - inp.queueFactor) * reqDuration / 2 : 0;
-  const reqPerSec = inp.concurrent / requestSeconds(inp);
+  const reqPerSec = inp.rps || inp.concurrent / requestSeconds(inp);
   // Capacity uses the card's actual speed at full batch, so it changes with the GPU.
   const capReqPerSec = best.replicas * best.batch / (full.ttft + inp.outTok * full.tpot);
 
@@ -1364,7 +1406,7 @@ function sizeOne(inp, gpu) {
     layout: L, tp: L.tp, pp: L.pp, slices: L.slices || 0, timeslice: !!L.timeslice,
     sharingAsked: inp.sharing && inp.sharing !== "none" ? inp.sharing : "",
     gpusPerReplica: L.g, batchPerReplica: best.batch, memBatch: best.memBatch,
-    binding: best.binding, replicas: best.replicas, prefillReplicas: best.prefillReplicas, demand, designLoad: demand,
+    binding: best.binding, burstBound, replicas: best.replicas, prefillReplicas: best.prefillReplicas, demand, designLoad: demand,
     used: best.used, freeGpu: best.gpus - best.used,
     loadGpus: best.gpus, loadNodes: best.nodes, redundancyGpus,
     gpus: totalGpus, nodes: totalNodes,
@@ -1406,9 +1448,9 @@ function sizeOnGpu(inp, gpu) {
   if (!inp.route) return sizeOne(inp, gpu);
   const base = Object.assign({}, inp, { route: null, redundancy: false });
   const share = inp.route.share;
-  const a = sizeOne(Object.assign({}, base, { concurrent: Math.max(1, Math.ceil(inp.concurrent * (1 - share))) }), gpu);
+  const a = sizeOne(Object.assign({}, base, scaleLoad(inp, 1 - share)), gpu);
   if (!a.feasible) return a;
-  const b = sizeOne(Object.assign({}, base, { model: inp.route.model, concurrent: Math.max(1, Math.ceil(inp.concurrent * share)) }), gpu);
+  const b = sizeOne(Object.assign({}, base, { model: inp.route.model }, scaleLoad(inp, share)), gpu);
   if (!b.feasible) return { feasible: false, gpu, reason: "Routed small Model (" + inp.route.model.name + "): " + b.reason };
   const gpn = a.gpusPerNode;
   const loadGpus = a.loadGpus + b.loadGpus;
@@ -1590,7 +1632,8 @@ function sizeCluster(inp, gpu) {
     infGpus = dedicated ? Math.min(n, infNeed) : n;
     if (inp.gpuCount) {
       // Re-size for the GPUs actually given: the best layout for 4 GPUs is not the one chosen for 40.
-      const at = c => sizeOnGpu(Object.assign({}, inp, { concurrent: c, redundancy: false, gpuCount: null }), gpu);
+      const load = c => !inp.rps ? { concurrent: c } : c === inp.concurrent ? {} : atRate(inp, c / requestSeconds(inp));
+      const at = c => sizeOnGpu(Object.assign({}, inp, load(c), { redundancy: false, gpuCount: null }), gpu);
       const fit = fitToGpus(at, infGpus, inp.concurrent, true);
       if (!fit) { const one = at(1); return { feasible: false, gpu, reason: one.feasible ? `Serving even one request needs ${one.loadGpus} GPUs here; the GPU Count Override leaves ${infGpus} for inference.` : one.reason }; }
       inf = fit.r; infSupported = fit.supported; infShort = infSupported < inp.concurrent;
@@ -1634,7 +1677,7 @@ function tokenUsage(inp) {
 /* ============================== UI ============================== */
 const $ = id => document.getElementById(id);
 /* Inputs that belong to one Workload, and inputs shared by the whole cluster. */
-const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "users", "conc", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
+const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "users", "conc", "rps", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
   "tmethod", "tdata", "tepochs", "tseq", "ttf", "tsched", "toff", "erps", "elat", "eitems", "etok", "wgpu", "apiIn", "apiOut"];
 const CL_FIELDS = ["head", "red", "par", "share", "vendor", "pools", "gpu", "gcount", "gpn", "curr", "fx", "srvp", "kwh", "pue", "ld", "yrs", "sup", "swg", "chrs", "cdisc", "cprice", "grow", "gyrs"];
 const WL_SET = new Set(WL_FIELDS);
@@ -1646,8 +1689,8 @@ const NUMERIC = {
   fx: [0.0001, 1e6], kwh: [0, 1e4], pue: [1, 3], ld: [1, 100], yrs: [1, 10], sup: [0, 100], swg: [0, 1e8], chrs: [1, 24], cdisc: [0, 95], grow: [0, 1000], gyrs: [1, 10]
 };
 const ENC_FIELDS = ["erps", "elat", "eitems", "etok"];
-const OPTIONAL = { ttf: [0.01, 1e6], gcount: [1, 1e5], srvp: [1, 1e12], cprice: [0.01, 1e8], apiIn: [0, 1e8], apiOut: [0, 1e8] };   // empty means "not set"
-const INF_FIELDS = ["users", "conc", "in", "out", "cache", "rpd", "ttft", "tpot", "head"];
+const OPTIONAL = { rps: [0.001, 1e6], ttf: [0.01, 1e6], gcount: [1, 1e5], srvp: [1, 1e12], cprice: [0.01, 1e8], apiIn: [0, 1e8], apiOut: [0, 1e8] };   // empty means "not set"
+const INF_FIELDS = ["users", "conc", "rps", "in", "out", "cache", "rpd", "ttft", "tpot", "head"];
 const TRAIN_FIELDS = ["tdata", "tepochs", "tseq", "toff", "ttf"];
 /* A field that is hidden for the current Workload Mode is not validated. */
 function skipField(id, get) {
@@ -1658,6 +1701,7 @@ function skipField(id, get) {
   if (enc && id === "head") return false;                   // Headroom also applies to these
   if ((mode === "train" || enc) && INF_FIELDS.includes(id)) return true;
   if ((mode === "inf" || enc) && TRAIN_FIELDS.includes(id)) return true;
+  if (id === "conc" && String(get("rps") || "").trim()) return true;   // replaced by the request rate
   return id === "toff" && !(mode === "both" && get("tsched") === "shared");
 }
 
@@ -1821,7 +1865,8 @@ function readInputs(get, ui) {
     gpuCount: v.gcount ? Math.floor(v.gcount) : null,
     model, prec, bpp: prec.bpp,
     totalUsers: v.users, concurrencyPct: v.conc,
-    concurrent: Math.max(1, Math.ceil(v.users * v.conc / 100 - 1e-9)),
+    ...(v.rps ? atRate({ ttftTarget: v.ttft, tpotTarget: v.tpot / 1000, outTok: v.out }, v.rps)
+      : { rps: null, concurrent: Math.max(1, Math.ceil(v.users * v.conc / 100 - 1e-9)) }),
     headroomPct: v.head, redundancy: $("red").checked,
     inTok: v.in, outTok: v.out, rpd: v.rpd, cachedPct: v.cache,
     preset, presetName: preset.name,
@@ -2075,7 +2120,8 @@ function hintFor(r, inp) {
       + " shorter context per request would also raise requests per Replica.";
     case "TPOT": return "TPOT-bound: each Replica stops at " + r.batchPerReplica + " requests to hold "
       + ms(inp.tpotTarget) + " per token. Relaxing the TPOT target, or a GPU with more memory bandwidth and compute, would cut the GPU count.";
-    case "TTFT": return "TTFT-bound: prefill of " + fmt(inp.inTok) + " input tokens dominates. Shorter prompts, "
+    case "TTFT": return "TTFT-bound: prefill of " + fmt(inp.inTok) + " input tokens dominates. "
+      + (r.burstBound ? "Fewer GPUs would carry the average load, but would miss the target when " + K.BURST_PROMPTS + " prompts arrive together. " : "") + "Shorter prompts, "
       + "a relaxed TTFT target, or a GPU with more compute would cut the GPU count.";
     case "Batch limit": return "Engine-bound: each Replica is at the assumed engine cap of " + K.MAX_BATCH
       + " requests. A smaller GPU may serve this load at lower cost.";
@@ -2085,6 +2131,7 @@ function hintFor(r, inp) {
   }
 }
 
+const rateText = x => `${x < 0.1 ? +x.toPrecision(2) : fmt(x, 2)} requests/s`;
 const plural = (n, w) => `${fmt(n)} ${w}${n === 1 ? "" : "s"}`;
 /* GPUs one Replica occupies, in words: "1/4 GPU", "4 GPUs", "16 GPUs (TP 8 × PP 2)". */
 const replicaGpus = r => r.slices ? `1/${r.slices} GPU` : plural(r.gpusPerReplica, "GPU") + (r.pp > 1 ? ` (${layoutName(r.layout)})` : "");
@@ -2133,7 +2180,7 @@ function purposeText(r, inp) {
   const what = r.mode === "train" ? inp.model.name : "it";
   const tune = !r.train ? "" : r.train.method.id === "full" ? `fully fine-tunes ${what}` : `fine-tunes ${what} with ${r.train.method.short}`;
   if (r.mode === "train") return tune;
-  const serve = `serves ${fmt(r.override ? Math.min(r.infSupported, inp.concurrent) : inp.concurrent)} Concurrent Requests of ${inp.model.name} at ${shortPrec(inp.prec)}`;
+  const serve = `serves ${fmt(r.override ? Math.min(r.infSupported, inp.concurrent) : inp.concurrent)} Concurrent Requests${inp.rps && !r.override ? ` (${rateText(inp.rps)})` : ""} of ${inp.model.name} at ${shortPrec(inp.prec)}`;
   return tune ? `${serve} and ${tune}` : serve;
 }
 
@@ -2683,7 +2730,7 @@ function workloadLine(inp, r) {
   if (isEnc(inp.mode)) return `${m} · ${MODE_NAMES[inp.mode]} · ${fmt(inp.enc.rps, 2)} req/s · ${r.slices ? fmt(r.used, 2) + " of a GPU" : plural(r.gpus, "GPU")} · latency ${ms(r.latency)}`;
   if (inp.mode === "train") return `${m} · ${inp.train.method.short} training · ${fmt(r.train.gpus)} GPUs · ${fmtDur(r.train.hours)} per run`;
   const lay = r.layout ? `DP ${fmt(r.replicas + (r.prefillReplicas || 0))} × ${layoutName(r.layout)}` : "";
-  return `${m} · ${inp.prec.name.split(" (")[0]} · ${fmt(inp.concurrent)} concurrent requests · ${lay} · TTFT ${sec(r.ttft)}, TPOT ${ms(r.tpot)}`
+  return `${m} · ${inp.prec.name.split(" (")[0]} · ${fmt(inp.concurrent)} concurrent requests${inp.rps ? ` (${rateText(inp.rps)})` : ""} · ${lay} · TTFT ${sec(r.ttft)}, TPOT ${ms(r.tpot)}`
     + (inp.mode === "both" && r.train ? ` · plus ${inp.train.method.short} training, ${fmtDur(r.train.hours)} per run` : "");
 }
 function exportData(pools, cp, c, cloud, workloadsText, headline, stats) {
@@ -2697,7 +2744,7 @@ function exportData(pools, cp, c, cloud, workloadsText, headline, stats) {
 /* ---- growth plan: the same GPU types, re-sized year by year as the load grows ---- */
 const grownInput = (inp, f) => isEnc(inp.mode) ? Object.assign({}, inp, { enc: Object.assign({}, inp.enc, { rps: inp.enc.rps * f }) })
   : inp.mode === "train" ? inp
-  : Object.assign({}, inp, { concurrent: Math.max(1, Math.ceil(inp.concurrent * f - 1e-9)), totalUsers: inp.totalUsers * f });
+  : Object.assign({}, inp, scaleLoad(inp, f), { totalUsers: inp.totalUsers * f });
 /* entries: [{ i, inp }] after Optimizations; gpuOf(i): the GPU type Workload i runs on in year 1. */
 function growthPlan(entries, gpuOf, cl, c, g) {
   const years = [], held = {};
@@ -3195,7 +3242,7 @@ function renderRecommendation(r, inp, auto, nOpt, title) {
       ${stat("Per day", compact(u.inDay + u.outDay) + " tokens", `${compact(u.inDay)} in · ${compact(u.outDay)} out`)}
       ${stat("Per month", compact(u.inMonth + u.outMonth) + " tokens", `${compact(u.inMonth)} in · ${compact(u.outMonth)} out`)}
     </div>
-    ${r.capacityOutTokS && u.outDay / 86400 > r.capacityOutTokS ? `<div class="note warn"><b>The daily volume is more than this peak sizing can serve.</b> ${compact(u.outDay)} output tokens a day average ${compact(u.outDay / 86400)} tok/s around the clock, above the ${compact(r.capacityOutTokS)} tok/s these GPUs produce at full load. Raise Total Users or the Concurrency Ratio, or lower requests per user per day.</div>` : ""}
+    ${r.capacityOutTokS && u.outDay / 86400 > r.capacityOutTokS ? `<div class="note warn"><b>The daily volume is more than this peak sizing can serve.</b> ${compact(u.outDay)} output tokens a day average ${compact(u.outDay / 86400)} tok/s around the clock, above the ${compact(r.capacityOutTokS)} tok/s these GPUs produce at full load. ${inp.rps ? "Raise the requests per second" : "Raise Total Users or the Concurrency Ratio"}, or lower requests per user per day.</div>` : ""}
     <p class="hint" style="margin-top:10px">Demand assumes each response takes as long as the Latency Targets allow (${sec(requestSeconds(inp))}); capacity uses this card's estimated speed at full batch. Consumption is ${fmt(inp.totalUsers)} Total Users × ${fmt(inp.rpd, 2)} requests per day.</p>
   </div>`;
 }
@@ -3214,7 +3261,7 @@ const smallerModel = (m, ratio) => MODELS.filter(x => !x.kind && x.paramsB <= m.
 
 /* Shorter responses at an unchanged request rate: requests in flight fall in proportion
  * to response length (decode time dominates a request's duration). */
-const shorterOutput = (inp, n) => ({ outTok: n, concurrent: Math.max(1, Math.ceil(inp.concurrent * n / inp.outTok)) });
+const shorterOutput = (inp, n) => inp.rps ? { outTok: n } : ({ outTok: n, concurrent: Math.max(1, Math.ceil(inp.concurrent * n / inp.outTok)) });
 
 /* Each make(inp) returns { title, desc, patch } or { title, na } when it cannot apply.
  * Selected Optimizations are applied in this order, each seeing the result of the previous. */
@@ -3268,12 +3315,12 @@ const OPTS = [
   { id: "respcache", group: "Workload shaping", assumed: true, make(inp) {
     const f = 1 - K.RESP_CACHE_HIT;
     return { title: `Response cache (${pct(K.RESP_CACHE_HIT)} hit rate)`,
-      patch: { concurrent: Math.max(1, Math.ceil(inp.concurrent * f)), rpd: inp.rpd * f },
+      patch: { ...scaleLoad(inp, f), rpd: inp.rpd * f },
       desc: `Repeated questions are answered without the GPU: assumed ${pct(K.RESP_CACHE_HIT)} of requests. Risk of stale or mismatched answers.` };
   } },
   { id: "batch", group: "Workload shaping", assumed: true, make(inp) {
     return { title: `Move batch work off-peak (${pct(K.BATCH_SHARE)} of peak)`,
-      patch: { concurrent: Math.max(1, Math.ceil(inp.concurrent * (1 - K.BATCH_SHARE))) },
+      patch: scaleLoad(inp, 1 - K.BATCH_SHARE),
       desc: `Non-interactive jobs run outside the peak: assumed ${pct(K.BATCH_SHARE)} of Concurrent Requests. Those jobs stop being interactive.` };
   } },
   { id: "route", group: "Workload shaping", assumed: true, make(inp) {
@@ -3371,6 +3418,8 @@ function applyOpts(std, ids) {
     if (!ids.has(o.id)) continue;
     const m = info[o.id] = o.make(inp);
     if (m.patch) inp = Object.assign({}, inp, m.patch);
+    // At a set request rate, a change of output length or Latency Target changes the requests in flight.
+    if (inp.rps) inp = Object.assign({}, inp, atRate(inp, inp.rps));
   }
   return { inp, info };
 }
@@ -3508,8 +3557,8 @@ function renderWorking(r, inp) {
         ${row("Replicas", `${compact(r.demandTokS)} ÷ (${compact(r.tokS / r.replicas)} × ${fmt(K.ENC_UTIL * 100)}% utilisation) → ${fmt(r.replicas)}`)}
         ${row("Latency", `one request of ${fmt(r.tokPerReq)} tokens spread over up to ${fmt(Math.min(r.replicas, e.items))} Replicas, stretched by queueing at ${fmt(r.util * 100)}% utilisation = ${ms(r.latency)}`)}`; }
   else if (r.mode !== "train") rows += `
-        ${row("Concurrent Requests", (() => { const raw = Math.max(1, Math.ceil(inp.totalUsers * inp.concurrencyPct / 100 - 1e-9)); return `${fmt(inp.totalUsers)} Total Users × ${fmt(inp.concurrencyPct, 2)}% = ${fmt(raw)}${raw !== inp.concurrent ? `, reduced to ${fmt(inp.concurrent)} by the selected Optimizations` : ""}`; })())}
-        ${row("Design load", `${fmt(inp.concurrent)}${inp.queueFactor ? ` × ${fmt(inp.queueFactor * 100)}% (the rest queue)` : ""} + ${fmt(inp.headroomPct, 1)}% Headroom = ${fmt(r.designLoad || r.demand)} requests${r.routed ? `, of which ${fmt(r.demand)} go to this Model` : ""}`)}
+        ${row("Concurrent Requests", inp.rps ? `${rateText(inp.rps)} × ${sec(requestSeconds(inp))} per response at the Latency Targets → ${fmt(inp.concurrent)}` : (() => { const raw = Math.max(1, Math.ceil(inp.totalUsers * inp.concurrencyPct / 100 - 1e-9)); return `${fmt(inp.totalUsers)} Total Users × ${fmt(inp.concurrencyPct, 2)}% = ${fmt(raw)}${raw !== inp.concurrent ? `, reduced to ${fmt(inp.concurrent)} by the selected Optimizations` : ""}`; })())}
+        ${row("Design load", `${inp.rps ? rateText(inp.rps) : fmt(inp.concurrent)}${inp.queueFactor ? ` × ${fmt(inp.queueFactor * 100)}% (the rest queue)` : ""} + ${fmt(inp.headroomPct, 1)}% Headroom = ${fmt(r.designLoad || r.demand)} requests${r.routed ? `, of which ${fmt(r.demand)} go to this Model` : ""}`)}
         ${row("Weight memory", `${fmt(inp.model.paramsB, 2)}B params × ${inp.bpp} bytes = ${fmt(r.weightsGB, 1)} GB`)}
         ${row("KV cache per request", `${fmt(inp.inTok + inp.outTok)} tokens × ${fmt(r.kvReqGB / (inp.inTok + inp.outTok) * 1e6, 0)} KB = ${fmt(r.kvReqGB, 2)} GB`)}
         ${row("Replica layout", `${layoutName(r.layout)}: ${replicaGpus(r)} (usable VRAM ${fmt(r.usableGB, 0)} GB after ${K.VRAM_OVERHEAD * 100}% overhead)`)}
@@ -3555,9 +3604,12 @@ function renderAssumptions(inp, applied) {
   if (llm) {
     li.push("Inference is served by a continuous-batching engine of the vLLM class.");
     li.push(`Speed model: generating a token is limited by reading the Model's weights from GPU memory (at ${fmt(K.BW_EFF * 100)}% of the datasheet bandwidth) and by per-request arithmetic (at ${fmt(K.DECODE_COMPUTE_EFF * 100)}% of peak compute); reading the prompt runs at ${fmt(K.PREFILL_COMPUTE_EFF * 100)}% of peak compute and slows generation for the requests sharing the Replica. These percentages were fitted to published vLLM results for one Model on one GPU type (Llama 3.1 8B on H100). The tool also uses each GPU's FP16 compute even at 8-bit Precision, which understates GPUs with FP8 hardware (H100, H200, Blackwell, L40S, L4, MI300X and later); 8-bit results there are conservative.`);
-    li.push(`The load is Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, and every request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
+    li.push(`${inp.rps
+      ? "The load is the peak request rate you entered plus Headroom. Concurrent Requests follow from it, taking each response to last as long as the Latency Targets allow. Total Users set only the daily and monthly token volume. Every"
+      : "The load is Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, so longer output means fewer new prompts; enter requests per second to hold the rate steady instead. Every"} request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
       ? `A Cached Prefix of ${fmt(inp.cachedPct, 1)}% of input tokens skips prefill; its KV memory is ${inp.sharedKv ? "held once per Replica, which is valid only if that prefix is common to all requests" : "still reserved per request"}.`
       : "No prefix caching is credited."}`);
+    if (!inp.disagg) li.push(`The TTFT target must also hold when ${K.BURST_PROMPTS} prompts arrive together, whatever the output length. That number is assumed, and the prompts are taken to go to different Replicas when there are several. The TTFT shown is the average, not this worst case.`);
     li.push(`KV cache is sized on the Workload Profile's context (input + output tokens), held in ${inp.kvBytes === 1 ? "8-bit" : "FP16"}, with ${K.VRAM_OVERHEAD * 100}% of VRAM reserved for runtime overhead.`);
     li.push(`A Replica is laid out as tensor-parallel width × pipeline stages${inp.parallel === "tp" ? " (tensor parallel only, as set)" : inp.parallel === "pp" ? " (pipeline parallel only, as set)" : ""}. Pipeline stages add memory but no speed, and their hand-off delay is assumed. A Replica too large for one Node spans whole Nodes and then needs a fast interconnect.`);
     li.push("Mixture-of-experts Models are treated as transformers that read only their active parameters per token. For Models with linear or compressed attention, only the layers that keep a per-token cache count towards KV memory. Both are simplifications.");
@@ -3582,7 +3634,7 @@ function renderAssumptions(inp, applied) {
   if (llm) li.push(`Monthly Token Usage assumes ${K.DAYS_PER_MONTH} days.`);
   const inputs = enc
     ? `${inp.model.name} · ${MODE_NAMES[inp.mode]} · ${fmt(inp.enc.rps, 2)} requests per second × ${fmt(inp.enc.items)} × ${fmt(inp.enc.tokens)} tokens · latency ≤ ${ms(inp.enc.latTarget)}`
-    : (llm ? `${inp.model.name} · ${inp.prec.name} · ${fmt(inp.totalUsers)} Total Users at ${fmt(inp.concurrencyPct, 2)}% concurrency ·
+    : (llm ? `${inp.model.name} · ${inp.prec.name} · ${fmt(inp.totalUsers)} Total Users ${inp.rps ? `with ${rateText(inp.rps)} at peak` : `at ${fmt(inp.concurrencyPct, 2)}% concurrency`} ·
       ${inp.presetName}: ${fmt(inp.inTok)} in / ${fmt(inp.outTok)} out tokens, Cached Prefix ${fmt(inp.cachedPct, 1)}%, ${fmt(inp.rpd, 2)} requests per user per day ·
       targets TTFT ≤ ${sec(inp.ttftTarget)}, TPOT ≤ ${ms(inp.tpotTarget)}` : inp.model.name)
       + (train ? ` · ${inp.train.method.short}: ${compact(inp.train.datasetTokens)} tokens × ${fmt(inp.train.epochs, 2)} epochs at ${fmt(inp.train.seqLen)} tokens${inp.train.targetHours ? `, Time to Finish ≤ ${fmtDur(inp.train.targetHours)}` : ""}` : "");
@@ -3615,6 +3667,7 @@ function render() {
   const many = workloads.length > 1, mixed = many && $("pools").value === "mixed";
   $("fPools").hidden = !many; $("fWgpu").hidden = !mixed; $("fGpu").hidden = mixed;
   const mode = $("mode").value, enc = isEnc(mode), hasInf = !enc && mode !== "train", hasTrain = !enc && mode !== "inf";
+  $("conc").disabled = $("rps").value.trim() !== "";
   $("customRow").hidden = $("model").value !== "custom";
   for (const id of ["fsLoad", "fsProfile", "fsLatency", "fPrec"]) $(id).hidden = !hasInf;
   for (const id of ["fsMargin", "fsLayout"]) $(id).hidden = !(hasInf || enc);
@@ -3649,7 +3702,9 @@ function render() {
   </dl>`;
   if (hasInf) {
     $("inWords").textContent = `(${fmt(std.inTok)} ≈ ${fmt(std.inTok * 0.75)} words, ${fmt(std.inTok / 667, 1)} pages)`;
-    $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b>`;
+    $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b>${std.rps
+      ? ` = ${rateText(std.rps)} × ${sec(requestSeconds(std))} per response at the Latency Targets`
+      : ` ≈ ${rateText(std.concurrent / requestSeconds(std))} at the Latency Targets`}`;
     $("derivedCtx").innerHTML = `Context length per request: <b>${fmt(std.inTok + std.outTok)}</b> tokens`;
     $("tpotHint").textContent = `${ms(std.tpotTarget)} per token ≈ ${fmt(1 / std.tpotTarget, 1)} tokens/s per user.`;
   }

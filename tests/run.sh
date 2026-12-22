@@ -9,6 +9,12 @@ run() { "$@" || status=1; }
 echo "== invariants: 6,000 random sizings checked against the calculation's own rules"
 run node tests/invariants.js "$page"
 
+echo "== longer output and prompts arriving together"
+run node tests/output-length.js "$page"
+
+echo "== sizing from requests per second"
+run node tests/request-rate.js "$page"
+
 echo "== benchmarks: speed model against published vLLM results (Llama 3.1 8B, H100)"
 run node tests/benchmarks.js "$page" '{}' quiet
 
@@ -17,7 +23,7 @@ run node tests/calibration.js "$page"
 
 echo "== pages render without missing values"
 for h in '' '#mode=both' '#mode=train&tmethod=full&model=llama33-70b&gpu=h100' '#mode=embed&model=bge-m3' \
-         '#mode=rerank&model=bge-reranker-v2-m3&eitems=20&elat=500' '#gpu=b300&model=kimi-k31&users=4000' \
+         '#mode=rerank&model=bge-reranker-v2-m3&eitems=20&elat=500' '#gpu=b300&model=kimi-k31&users=4000' '#gpu=h100&model=llama33-70b&rps=2.5&opt=capout.batch.ttft&grow=50&gyrs=3' '#gpu=h100&rps=0.05&gcount=2' \
          '#gpu=h100&model=qwen35-4b&users=50&share=mig' '#gpu=h100&curr=THB&fx=33&cprice=80' \
          '#n=3&gpu=h100&red=1&share=mig&1.mode=embed&1.model=bge-m3&2.mode=rerank&2.model=bge-reranker-v2-m3' \
          '#gpu=h100&model=llama33-70b&grow=50&gyrs=4&red=1' \

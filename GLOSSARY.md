@@ -31,8 +31,12 @@ The fraction of Total Users with a request in flight at the same instant.
 _Avoid_: Active ratio, peak factor
 
 **Concurrent Requests**:
-The number of requests being generated at the same instant; Total Users × Concurrency Ratio. This, not Total Users, drives the Sizing.
+The number of requests being generated at the same instant; Total Users × Concurrency Ratio, or, when a Request Rate is entered, that rate × the time one response takes at the Latency Targets. This, not Total Users, drives the Sizing.
 _Avoid_: Concurrent users, active users, sessions
+
+**Request Rate**:
+Requests arriving per second at peak. Optional for LLM inference, where it replaces the Concurrency Ratio and stays fixed when output length changes; required for an Encoder Workload.
+_Avoid_: QPS, throughput, traffic
 
 **Workload Profile**:
 The shape of a typical request: average input tokens, average output tokens, and context length. Supplied by a preset (chat, RAG, code, agent) and editable. Output tokens count everything generated, including hidden reasoning tokens.
