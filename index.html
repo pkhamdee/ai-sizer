@@ -458,10 +458,9 @@ h3.optgroup + .opt { border-top: 0; }
       </div>
       <div class="field">
         <label for="rps">Requests per second <small>(peak, optional)</small></label>
-        <input type="number" id="rps" min="0.000001" step="any" placeholder="from users and ratio">
+        <input type="number" id="rps" min="0.001" step="any" placeholder="from users and ratio">
         <div class="err" id="rps-err"></div>
-        <p class="hint" id="rpsHint"></p>
-        <div hidden><input type="hidden" id="rpsHeld" value=""></div>
+        <p class="hint">If you know the peak request rate, enter it: it replaces the Concurrency Ratio, and longer output then raises Concurrent Requests.</p>
       </div>
       <div class="derived" id="derivedLoad"></div>
     </fieldset>
@@ -1678,7 +1677,7 @@ function tokenUsage(inp) {
 /* ============================== UI ============================== */
 const $ = id => document.getElementById(id);
 /* Inputs that belong to one Workload, and inputs shared by the whole cluster. */
-const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "users", "conc", "rps", "rpsHeld", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
+const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "users", "conc", "rps", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
   "tmethod", "tdata", "tepochs", "tseq", "ttf", "tsched", "toff", "erps", "elat", "eitems", "etok", "wgpu", "apiIn", "apiOut"];
 const CL_FIELDS = ["head", "red", "par", "share", "vendor", "pools", "gpu", "gcount", "gpn", "curr", "fx", "srvp", "kwh", "pue", "ld", "yrs", "sup", "swg", "chrs", "cdisc", "cprice", "grow", "gyrs"];
 const WL_SET = new Set(WL_FIELDS);
@@ -1690,7 +1689,7 @@ const NUMERIC = {
   fx: [0.0001, 1e6], kwh: [0, 1e4], pue: [1, 3], ld: [1, 100], yrs: [1, 10], sup: [0, 100], swg: [0, 1e8], chrs: [1, 24], cdisc: [0, 95], grow: [0, 1000], gyrs: [1, 10]
 };
 const ENC_FIELDS = ["erps", "elat", "eitems", "etok"];
-const OPTIONAL = { rps: [0.000001, 1e6], ttf: [0.01, 1e6], gcount: [1, 1e5], srvp: [1, 1e12], cprice: [0.01, 1e8], apiIn: [0, 1e8], apiOut: [0, 1e8] };   // empty means "not set"
+const OPTIONAL = { rps: [0.001, 1e6], ttf: [0.01, 1e6], gcount: [1, 1e5], srvp: [1, 1e12], cprice: [0.01, 1e8], apiIn: [0, 1e8], apiOut: [0, 1e8] };   // empty means "not set"
 const INF_FIELDS = ["users", "conc", "rps", "in", "out", "cache", "rpd", "ttft", "tpot", "head"];
 const TRAIN_FIELDS = ["tdata", "tepochs", "tseq", "toff", "ttf"];
 /* A field that is hidden for the current Workload Mode is not validated. */
@@ -1849,7 +1848,7 @@ function readInputs(get, ui) {
   for (const id in OPTIONAL) {
     const [lo, hi] = OPTIONAL[id], raw = String(get(id) || "").trim();
     const n = raw === "" || skipField(id, get) ? null : parseFloat(raw);
-    mark(id, n !== null && (!isFinite(n) || n < lo || n > hi), `Leave empty, or enter a number from ${fmt(lo, 6)} to ${compact(hi)}.`);
+    mark(id, n !== null && (!isFinite(n) || n < lo || n > hi), `Leave empty, or enter a number from ${fmt(lo, 2)} to ${compact(hi)}.`);
     v[id] = n;
   }
   if (!valid) return null;
@@ -3607,7 +3606,7 @@ function renderAssumptions(inp, applied) {
     li.push(`Speed model: generating a token is limited by reading the Model's weights from GPU memory (at ${fmt(K.BW_EFF * 100)}% of the datasheet bandwidth) and by per-request arithmetic (at ${fmt(K.DECODE_COMPUTE_EFF * 100)}% of peak compute); reading the prompt runs at ${fmt(K.PREFILL_COMPUTE_EFF * 100)}% of peak compute and slows generation for the requests sharing the Replica. These percentages were fitted to published vLLM results for one Model on one GPU type (Llama 3.1 8B on H100). The tool also uses each GPU's FP16 compute even at 8-bit Precision, which understates GPUs with FP8 hardware (H100, H200, Blackwell, L40S, L4, MI300X and later); 8-bit results there are conservative.`);
     li.push(`${inp.rps
       ? "The load is the peak request rate you entered plus Headroom. Concurrent Requests follow from it, taking each response to last as long as the Latency Targets allow. Total Users set only the daily and monthly token volume. Every"
-      : "The load is Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, so the same Concurrent Requests with longer output means fewer new prompts; changing Output tokens therefore fills in and holds the requests per second. Every"} request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
+      : "The load is Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, so longer output means fewer new prompts; enter requests per second to hold the rate steady instead. Every"} request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
       ? `A Cached Prefix of ${fmt(inp.cachedPct, 1)}% of input tokens skips prefill; its KV memory is ${inp.sharedKv ? "held once per Replica, which is valid only if that prefix is common to all requests" : "still reserved per request"}.`
       : "No prefix caching is credited."}`);
     if (!inp.disagg) li.push(`The TTFT target must also hold when ${K.BURST_PROMPTS} prompts arrive together, whatever the output length. That number is assumed, and the prompts are taken to go to different Replicas when there are several. The TTFT shown is the average, not this worst case.`);
@@ -3691,7 +3690,6 @@ function render() {
     syncSections(); buildNav();
     return;
   }
-  impliedPerUser = hasInf && !std.rps ? std.concurrent / requestSeconds(std) / std.totalUsers : null;
   const m = std.model, moe = m.activeB !== m.paramsB;
   $("modelInfo").hidden = false;
   $("modelInfo").innerHTML = `<dl>
@@ -3707,9 +3705,6 @@ function render() {
     $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b>${std.rps
       ? ` = ${rateText(std.rps)} × ${sec(requestSeconds(std))} per response at the Latency Targets`
       : ` ≈ ${rateText(std.concurrent / requestSeconds(std))} at the Latency Targets`}`;
-    $("rpsHint").textContent = $("rpsHeld").value
-      ? "Filled in when you changed Output tokens, so the same traffic is compared. It follows Total Users. Clear it to size from the Concurrency Ratio."
-      : "Replaces the Concurrency Ratio. Left empty, it is filled in and held when you change Output tokens.";
     $("derivedCtx").innerHTML = `Context length per request: <b>${fmt(std.inTok + std.outTok)}</b> tokens`;
     $("tpotHint").textContent = `${ms(std.tpotTarget)} per token ≈ ${fmt(1 / std.tpotTarget, 1)} tokens/s per user.`;
   }
@@ -3849,7 +3844,7 @@ function saveHash() {
     const pre = i ? i + "." : "";
     for (const id of WL_FIELDS) {
       if ((id === "cp" || id === "cc") && w.v.model !== "custom") continue;
-      if ((id === "wgpu" || id === "rpsHeld") && !w.v[id]) continue;
+      if (id === "wgpu" && !w.v.wgpu) continue;
       p.set(pre + id, w.v[id] ?? "");
     }
     // Workload 1 shares its key with the cluster-wide Optimizations, as older links did.
@@ -3917,24 +3912,8 @@ $("wlAdd").addEventListener("click", () => {
   $("model").focus();
 });
 
-/* Longer answers do not make users ask less often. So the first edit of Output tokens fills in
- * the request rate the inputs implied before it, and holds it. rpsHeld keeps that rate per user:
- * it marks the rate as ours, not the user's, and lets it follow Total Users. */
-let impliedPerUser = null;                                 // set by render() while no rate is entered
-function holdRate(id) {
-  if (id === "rps") $("rpsHeld").value = "";               // typed or cleared by the user: theirs from now on
-  if (id === "preset" && $("rpsHeld").value) $("rps").value = $("rpsHeld").value = "";
-  if (id === "out" && !$("rps").value.trim() && impliedPerUser) $("rpsHeld").value = impliedPerUser;
-  const users = parseFloat($("users").value);
-  if ((id !== "out" && id !== "users") || !$("rpsHeld").value || !(users > 0)) return;
-  // Rounded down, so that rounding never adds a Concurrent Request.
-  const rps = users * $("rpsHeld").value, unit = Math.pow(10, Math.floor(Math.log10(rps)) - 5);
-  $("rps").value = +(Math.floor(rps / unit) * unit).toPrecision(6);
-}
-
 let lastFx = 1;
 $("form").addEventListener("input", e => {
-  holdRate(e.target.id);
   if (e.target.id === "preset") applyPreset();
   // Money entered in your currency follows a change of exchange rate.
   if (e.target.id === "fx") {

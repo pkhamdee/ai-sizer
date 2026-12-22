@@ -15,9 +15,6 @@ run node tests/output-length.js "$page"
 echo "== sizing from requests per second"
 run node tests/request-rate.js "$page"
 
-echo "== editing Output tokens holds the request rate"
-run node tests/hold-rate.js "$page"
-
 echo "== benchmarks: speed model against published vLLM results (Llama 3.1 8B, H100)"
 run node tests/benchmarks.js "$page" '{}' quiet
 
