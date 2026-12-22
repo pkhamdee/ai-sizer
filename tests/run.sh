@@ -15,8 +15,14 @@ run node tests/output-length.js "$page"
 echo "== sizing from requests per second"
 run node tests/request-rate.js "$page"
 
+echo "== the Load section: requests per second, or users and ratio"
+run node tests/load-mode.js "$page"
+
 echo "== benchmarks: speed model against published vLLM results (Llama 3.1 8B, H100)"
 run node tests/benchmarks.js "$page" '{}' quiet
+
+echo "== speed model against independent published results (NIM, InferenceX, Spheron)"
+run node tests/benchmarks-wide.js "$page" | tail -1
 
 echo "== calibration fits match the benchmark they were given"
 run node tests/calibration.js "$page"

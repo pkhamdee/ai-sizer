@@ -444,26 +444,34 @@ h3.optgroup + .opt { border-top: 0; }
 
     <fieldset id="fsLoad">
       <legend>Load</legend>
+      <div class="field">
+        <label for="load">Size the load from</label>
+        <select id="load">
+          <option value="rate">Requests per second (recommended)</option>
+          <option value="users">Users × Concurrency Ratio</option>
+        </select>
+      </div>
+      <div class="field" id="fRps">
+        <label for="rps">Requests per second <small>(peak)</small></label>
+        <input type="number" id="rps" min="0.001" step="any" value="6.25">
+        <div class="err" id="rps-err"></div>
+        <p class="hint">New requests arriving each second at the busiest time. It stays the same when the output gets longer, so Concurrent Requests rise.</p>
+      </div>
       <div class="row">
         <div class="field">
           <label for="users">Total Users</label>
           <input type="number" id="users" min="1" step="1" value="1000">
           <div class="err" id="users-err"></div>
         </div>
-        <div class="field">
+        <div class="field" id="fConc">
           <label for="conc">Concurrency Ratio <small>(%)</small></label>
           <input type="number" id="conc" min="0.01" max="100" step="any" value="10">
           <div class="err" id="conc-err"></div>
         </div>
       </div>
-      <div class="field">
-        <label for="rps">Requests per second <small>(peak, optional)</small></label>
-        <input type="number" id="rps" min="0.001" step="any" placeholder="from users and ratio">
-        <div class="err" id="rps-err"></div>
-        <p class="hint">If you know the peak request rate, enter it: it replaces the Concurrency Ratio, and longer output then raises Concurrent Requests.</p>
-      </div>
+      <p class="hint" id="usersHint" style="margin:-4px 0 10px" hidden>Total Users set the daily token volume and the cost per token here, not the GPU count.</p>
       <div class="derived" id="derivedLoad"></div>
-      <div class="note warn" id="rpsWarn" hidden><b>Requests per second is blank.</b> Longer output then counts as less traffic, so the GPU count can drop. To compare output lengths, enter the same requests per second for each.</div>
+      <div class="note warn" id="rpsWarn" hidden><b>Sized from users and ratio.</b> Longer output then counts as less traffic, so the GPU count can drop. To compare output lengths, size the load from requests per second.</div>
     </fieldset>
 
     <fieldset id="fsProfile">
@@ -887,7 +895,7 @@ const K = {
   DAYS_PER_MONTH: 30
 };
 
-let catalogDate = "2026-11-16";   // date of the catalog below; replaced when catalog.js loads
+let catalogDate = "2026-12-22";   // date of the catalog below; replaced when catalog.js loads
 
 /* Optional online catalog for "Refresh models & cards". Leave empty to use only what is
  * built into this file. Set it to the https:// URL of a hosted catalog.js, a script that assigns
@@ -1678,7 +1686,7 @@ function tokenUsage(inp) {
 /* ============================== UI ============================== */
 const $ = id => document.getElementById(id);
 /* Inputs that belong to one Workload, and inputs shared by the whole cluster. */
-const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "users", "conc", "rps", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
+const WL_FIELDS = ["mode", "model", "cp", "cc", "prec", "load", "users", "conc", "rps", "preset", "in", "out", "cache", "rpd", "ttft", "tpot",
   "tmethod", "tdata", "tepochs", "tseq", "ttf", "tsched", "toff", "erps", "elat", "eitems", "etok", "wgpu", "apiIn", "apiOut"];
 const CL_FIELDS = ["head", "red", "par", "share", "vendor", "pools", "gpu", "gcount", "gpn", "curr", "fx", "srvp", "kwh", "pue", "ld", "yrs", "sup", "swg", "chrs", "cdisc", "cprice", "grow", "gyrs"];
 const WL_SET = new Set(WL_FIELDS);
@@ -1702,7 +1710,8 @@ function skipField(id, get) {
   if (enc && id === "head") return false;                   // Headroom also applies to these
   if ((mode === "train" || enc) && INF_FIELDS.includes(id)) return true;
   if ((mode === "inf" || enc) && TRAIN_FIELDS.includes(id)) return true;
-  if (id === "conc" && String(get("rps") || "").trim()) return true;   // replaced by the request rate
+  if (id === "conc" && get("load") === "rate") return true;   // the load is entered one way or the other
+  if (id === "rps" && get("load") !== "rate") return true;
   return id === "toff" && !(mode === "both" && get("tsched") === "shared");
 }
 
@@ -1852,6 +1861,7 @@ function readInputs(get, ui) {
     mark(id, n !== null && (!isFinite(n) || n < lo || n > hi), `Leave empty, or enter a number from ${fmt(lo, 2)} to ${compact(hi)}.`);
     v[id] = n;
   }
+  if (!skipField("rps", get) && v.rps === null) mark("rps", true, "Enter the peak requests per second, or size the load from users.");
   if (!valid) return null;
   const model = get("model") === "custom" ? customModel(v.cp, v.cc) : MODELS.find(m => m.id === get("model"));
   const prec = PRECISIONS.find(p => p.id === get("prec")), preset = PRESETS.find(p => p.id === get("preset"));
@@ -2481,14 +2491,15 @@ function renderInfra(pools) {
 
 /* ---- cost estimate ----
  * Default prices in USD, for a fully populated Node of the catalog shape. "public" = a figure
- * reported publicly in late 2026 (typical integrated price; quotes vary widely); "est" = no source
+ * reported publicly, read 2026-12-22 (H200, B200, B300: middle of the starting prices on a server
+ * vendor's live product pages; quotes vary widely); "est" = no source
  * found, an estimate to replace with a quote. Every price can be overridden in the form. */
 const NODE_PRICES = {
-  h100: { usd: 285000, src: "public" }, h200: { usd: 370000, src: "public" }, b200: { usd: 450000, src: "public" },
-  b300: { usd: 600000, src: "public" }, mi355x: { usd: 590000, src: "public" },
+  h100: { usd: 285000, src: "public" }, h200: { usd: 317000, src: "public" }, b200: { usd: 483000, src: "public" },
+  b300: { usd: 535000, src: "public" }, mi355x: { usd: 590000, src: "public" },
   mi350x: { usd: 450000, src: "est" }, mi325x: { usd: 320000, src: "est" }, mi300x: { usd: 250000, src: "est" },
   "a100-80": { usd: 150000, src: "est" }, "a100-40": { usd: 120000, src: "est" },
-  l40s: { usd: 120000, src: "est" }, rtxp6k: { usd: 140000, src: "est" }, rtxp4500: { usd: 60000, src: "est" },
+  l40s: { usd: 120000, src: "est" }, rtxp6k: { usd: 172000, src: "public" }, rtxp4500: { usd: 60000, src: "est" },
   l4: { usd: 40000, src: "est" }, a10: { usd: 40000, src: "est" }
 };
 const PRICE = {               // USD, all estimates to replace with quotes
@@ -2508,7 +2519,7 @@ function costPlan(pools, bom, c, tokensPerMonth, powerKW, trainRuns) {
     const fitted = fittedGpus(pool), perNode = perNodeFull * (PRICE.BASE_SHARE + (1 - PRICE.BASE_SHARE) * Math.min(1, fitted / full));
     capex.push({ item: `Servers · ${pool.gpu.name}`, qty: `${pool.nodes} × ${fmt(fitted)}-GPU Node`, cost: pool.nodes * perNode, n: pool.nodes, unit: "Node", each: perNode,
       spec: nodeSpec(pool).filter(([k]) => k !== "Power and space").map(([k, v]) => `${k}: ${v}`).join("; "),
-      note: c.serverPrice && pools.length === 1 ? "your price" : pr.src === "public" ? "public figure, late 2026" : "estimate, no source found" });
+      note: c.serverPrice && pools.length === 1 ? "your price" : pr.src === "public" ? "public figure, December 2026" : "estimate, no source found" });
   }
   for (const f of bom.fabric) {
     const sw = PRICE.FABRIC_SWITCH[f.nic] || PRICE.FABRIC_SWITCH.other, port = PRICE.FABRIC_PORT[f.nic] || PRICE.FABRIC_PORT.other;
@@ -2536,56 +2547,65 @@ function costPlan(pools, bom, c, tokensPerMonth, powerKW, trainRuns) {
   const perMTok = tokensPerMonth > 0 ? tco / (tokensPerMonth * 12 * c.years / 1e6) : null;
   return { capex, capTotal, opex, opYear, tco, gpus, gpuHour, perMTok, tokensPerMonth, trainRuns: trainRuns.map(t => ({ ...t, cost: t.gpus * t.hours * gpuHour })) };
 }
-/* On-demand cloud price per GPU-hour, USD, mid-November 2026. neo = neoclouds, the specialist GPU clouds
- * (CoreWeave, Lambda, Crusoe, RunPod and similar; a middle value of the rates seen),
- * hyper = AWS, Azure or Google Cloud list price. src "public" = from published price trackers;
- * "est" = no current price found, an estimate to replace. */
+/* On-demand cloud price per GPU-hour, USD, read 2026-12-22. neo = neoclouds, the specialist GPU clouds
+ * (CoreWeave, Lambda, Crusoe, RunPod and similar): the all-provider on-demand median from the
+ * getdeploying.com tracker (A100 split by memory size from its rows). hyper = AWS, Azure or Google
+ * Cloud on-demand list price, cheapest of the three per GPU (MI355X: Oracle). src "public" = both
+ * found; "est" = at least one not found (MI325X hyper, MI350X both), an estimate to replace. */
 const CLOUD_PRICES = {
-  h100: { neo: 3.5, hyper: 6.88, src: "public" }, h200: { neo: 4.6, hyper: 7.91, src: "public" },
-  b200: { neo: 8.3, hyper: 14.24, src: "public" }, b300: { neo: 9.5, hyper: 17.8, src: "public" },
-  mi355x: { neo: 6.0, hyper: 8.6, src: "public" }, "a100-80": { neo: 1.49, hyper: 4.1, src: "public" },
-  l40s: { neo: 1.3, hyper: 1.86, src: "public" }, l4: { neo: 0.5, hyper: 0.7, src: "public" },
-  rtxp6k: { neo: 1.64, hyper: 3.0, src: "est" }, mi300x: { neo: 2.5, hyper: 6.0, src: "est" },
-  mi325x: { neo: 3.0, hyper: 6.5, src: "est" }, mi350x: { neo: 4.5, hyper: 7.5, src: "est" },
-  "a100-40": { neo: 1.2, hyper: 3.4, src: "est" }, a10: { neo: 0.75, hyper: 1.0, src: "est" }, rtxp4500: { neo: 0.7, hyper: 1.2, src: "est" }
+  h100: { neo: 3.7, hyper: 6.88, src: "public" }, h200: { neo: 4.5, hyper: 7.91, src: "public" },
+  b200: { neo: 8.5, hyper: 14.24, src: "public" }, b300: { neo: 9.5, hyper: 17.8, src: "public" },
+  mi355x: { neo: 7.28, hyper: 8.6, src: "public" }, "a100-80": { neo: 2.0, hyper: 4.1, src: "public" },
+  l40s: { neo: 1.65, hyper: 1.86, src: "public" }, l4: { neo: 0.78, hyper: 0.71, src: "public" },
+  rtxp6k: { neo: 2.45, hyper: 3.36, src: "public" }, mi300x: { neo: 3.19, hyper: 6.0, src: "public" },
+  mi325x: { neo: 3.18, hyper: 6.5, src: "est" }, mi350x: { neo: 4.5, hyper: 7.5, src: "est" },
+  "a100-40": { neo: 1.97, hyper: 3.4, src: "public" }, a10: { neo: 1.42, hyper: 3.2, src: "public" }, rtxp4500: { neo: 1.05, hyper: 2.52, src: "public" }
 };
 /* Pay-per-token API prices, USD per million tokens [input, output], for the same open-weight Model
- * served by hosted providers. LLMs: every paid provider on OpenRouter's public listing, read
- * 2026-11-17 (low = cheapest provider by a 3:1 input:output blend, med = median across providers,
- * n = providers, by = cheapest provider). Embedding models: published provider prices found on the
- * web (src "web"). Rerankers: no public price found. A Model missing here has no API price. */
+ * served by hosted providers: every paid endpoint on OpenRouter's public listing for the Model's
+ * standard (on-demand, not batch) entry, read 2026-12-22. low = cheapest endpoint by a 3:1
+ * input:output blend, med = median across endpoints, n = endpoints (a provider's flex, spot and
+ * regional tiers count separately), by = cheapest provider. Listed prices include providers'
+ * temporary discounts. A Model missing here has no API price. */
 const API_PRICES = {
-  "qwen35-9b": { low: [0.08, 0.12], med: [0.1, 0.15], n: 8, by: "DeepInfra" },
-  "qwen38-27b": { low: [0.16, 2], med: [0.16, 2], n: 1, by: "DeepInfra" },
-  "qwen36-35b-a3b": { low: [0.053, 0.488], med: [0.1, 0.9], n: 11, by: "PrimeIntellect" },
-  "qwen35-122b": { low: [0.26, 2.08], med: [0.28, 2.24], n: 4, by: "SiliconFlow" },
+  "qwen35-9b": { low: [0.0425, 0.0625], med: [0.1, 0.15], n: 10, by: "PrimeIntellect" },
+  "qwen38-27b": { low: [0.04, 1.35], med: [0.2, 1.955], n: 24, by: "Near AI" },
+  "qwen36-35b-a3b": { low: [0.06, 0.45], med: [0.1, 0.9], n: 12, by: "PrimeIntellect" },
+  "qwen35-122b": { low: [0.26, 2.08], med: [0.26, 2.08], n: 1, by: "Alibaba" },
   "qwen38-flash": { low: [0.15, 0.47], med: [0.15, 0.47], n: 2, by: "Alibaba" },
-  "qwen35-397b": { low: [0.36, 2.4], med: [0.575, 3.6], n: 10, by: "DeepInfra" },
-  "qwen38-max": { low: [2, 6], med: [2, 6], n: 4, by: "Novita" },
-  "ministral3-3b": { low: [0.1, 0.1], med: [0.105, 0.105], n: 2, by: "Mistral" },
-  "ministral3-8b": { low: [0.15, 0.15], med: [0.1575, 0.1575], n: 2, by: "Mistral" },
-  "ministral3-14b": { low: [0.2, 0.2], med: [0.21, 0.21], n: 2, by: "Mistral" },
-  "mistral-s4": { low: [0.15, 0.6], med: [0.165, 0.66], n: 3, by: "Mistral" },
-  "mistral-m35": { low: [0.75, 3.75], med: [0.75, 3.75], n: 1, by: "Mistral" },
-  "mistral-l4": { low: [0.7, 2.1], med: [0.735, 2.205], n: 2, by: "Mistral" },
-  "deepseek-v4-flash": { low: [0.072, 0.144], med: [0.12, 0.27], n: 15, by: "DeepInfra" },
-  "deepseek-v4-pro": { low: [0.66, 1.98], med: [1.32, 3.96], n: 26, by: "StreamLake" },
-  "gpt-oss-20b": { low: [0.024, 0.112], med: [0.024, 0.112], n: 1, by: "DeepInfra" },
-  "gpt-oss-120b": { low: [0.0296, 0.136], med: [0.0296, 0.136], n: 1, by: "DeepInfra" },
-  "llama4-scout": { low: [0.08, 0.24], med: [0.125, 0.375], n: 4, by: "DeepInfra" },
-  "llama4-maverick": { low: [0.35, 1], med: [0.35, 1.075], n: 2, by: "Parasail" },
-  "llama33-70b": { low: [0.1, 0.32], med: [0.59, 0.72], n: 9, by: "DeepInfra" },
-  "granite42-8b": { low: [0.06, 0.15], med: [0.06, 0.2], n: 2, by: "CoreWeave" },
+  "qwen35-397b": { low: [0.36, 2.4], med: [0.475, 3.3], n: 6, by: "DeepInfra" },
+  "qwen38-max": { low: [2, 6], med: [2, 6], n: 3, by: "Modal" },
+  "ministral3-3b": { low: [0.1, 0.1], med: [0.1, 0.1], n: 1, by: "Mistral" },
+  "ministral3-8b": { low: [0.15, 0.15], med: [0.15, 0.15], n: 1, by: "Mistral" },
+  "ministral3-14b": { low: [0.2, 0.2], med: [0.2, 0.2], n: 1, by: "Mistral" },
+  "mistral-s4": { low: [0.15, 0.6], med: [0.15, 0.6], n: 1, by: "Mistral" },
+  "mistral-m35": { low: [1.5, 7.5], med: [1.5, 7.5], n: 1, by: "Mistral" },
+  "mistral-l4": { low: [0.7, 2.1], med: [0.7, 2.1], n: 1, by: "Mistral" },
+  "deepseek-v4-flash": { low: [0.07, 0.14], med: [0.13, 0.27], n: 9, by: "Cohere" },
+  "deepseek-v4-pro": { low: [0.55, 2], med: [1.32, 3.96], n: 20, by: "Relace" },
+  "gpt-oss-20b": { low: [0.017, 0.085], med: [0.03, 0.15], n: 11, by: "Darkbloom" },
+  "gpt-oss-120b": { low: [0.03, 0.15], med: [0.1, 0.42], n: 19, by: "Near AI" },
+  "llama4-scout": { low: [0.08, 0.24], med: [0.1, 0.3], n: 3, by: "DeepInfra" },
+  "llama4-maverick": { low: [0.35, 1], med: [0.35, 1], n: 1, by: "Parasail" },
+  "llama33-70b": { low: [0.1, 0.32], med: [0.293, 0.71], n: 7, by: "DeepInfra" },
+  "granite42-8b": { low: [0.06, 0.15], med: [0.06, 0.15], n: 1, by: "CoreWeave" },
   "phi4": { low: [0.056, 0.112], med: [0.063, 0.126], n: 2, by: "DeepInfra" },
-  "glm53-flash": { low: [0.024, 0.069], med: [0.0625, 0.215], n: 4, by: "Morph" },
-  "minimax-m3": { low: [0.224, 0.88], med: [0.224, 0.88], n: 1, by: "DeepInfra" },
-  "kimi-k31": { low: [0.372, 5.583], med: [0.536, 5.7915], n: 2, by: "Morph" },
-  "llama31-8b": { low: [0.02, 0.04], med: [0.101, 0.15], n: 4, by: "DeepInfra" },
-  "bge-m3": { low: [0.01, 0], med: [0.016, 0], n: 3, by: "Novita", src: "web" },
-  "qwen3-emb-8b": { low: [0.01, 0], med: [0.04, 0], n: 5, by: "DeepInfra", src: "web" }
-
+  "glm53-flash": { low: [0.0375, 0.125], med: [0.13, 0.5], n: 47, by: "Fireworks" },
+  "minimax-m3": { low: [0.224, 0.88], med: [0.3, 1.2], n: 7, by: "DeepInfra" },
+  "kimi-k31": { low: [1, 5], med: [2, 10], n: 45, by: "Fireworks" },
+  "llama31-8b": { low: [0.02, 0.04], med: [0.135, 0.15], n: 4, by: "DeepInfra" },
+  "gemma4-26b": { low: [0.03288, 0.12055], med: [0.08, 0.3], n: 16, by: "Darkbloom" },
+  "gemma4-31b": { low: [0.1, 0.34], med: [0.14, 0.375], n: 22, by: "CoreWeave" },
+  "nemotron35-super": { low: [0.06, 0.35], med: [0.15, 0.5], n: 9, by: "Darkbloom" },
+  "bge-m3": { low: [0.01, 0], med: [0.01, 0], n: 2, by: "DeepInfra" },
+  "qwen3-emb-8b": { low: [0.01, 0], med: [0.01, 0], n: 4, by: "DeepInfra" },
+  "qwen3-emb-4b": { low: [0.02, 0], med: [0.02, 0], n: 2, by: "DeepInfra" },
+  "nemotron35-embed-1b": { low: [0.015, 0], med: [0.015, 0], n: 1, by: "DeepInfra" },
+  "nemotron35-rerank-8b": { low: [0.05, 0], med: [0.05, 0], n: 1, by: "DeepInfra" },
+  "qwen3-rerank-06b": { low: [0.2, 0], med: [0.2, 0], n: 1, by: "PrimeIntellect" },
+  "qwen3-rerank-8b": { low: [0.2, 0], med: [0.2, 0], n: 2, by: "PrimeIntellect" }
 };
-const API_DATE = "2026-11-17";
+const API_DATE = "2026-12-22";
 /* Tokens a Workload processes per month: daily volume for LLMs; for embedding and reranking,
  * the peak request rate held at the cost section's average load around the clock. */
 function monthlyTokens(inp, c) {
@@ -2678,7 +2698,7 @@ function renderCost(cp, c, cloud) {
       <tr><td>Own cluster pays for itself</td><td></td>${cloud.map(t => `<td>${t.missing && t.missing.length ? `no API price for ${t.missing.map(esc).join(", ")}` : t.breakEvenMonths === null ? (t.api ? "never: the API costs less per month" : "never: renting costs less per month") : t.breakEvenMonths > c.years * 12 ? `after ${fmt(t.breakEvenMonths / 12, 1)} years (beyond ${plural(c.years, "year")})` : `after ${fmt(t.breakEvenMonths, 0)} months`}</td>`).join("")}</tr>
       ${cp.trainRuns.length ? cp.trainRuns.map((r, k) => `<tr><td>One training run · ${r.model}</td><td>${fmtMoney(r.cost, c)}</td>${cloud.map(t => `<td>${t.runs[k].cost === null ? "–" : fmtMoney(t.runs[k].cost, c)}</td>`).join("")}</tr>`).join("") : ""}
     </tbody></table></div>
-    <p class="hint" style="margin-top:6px">${cloud.some(t => t.key === "neo") ? "Neoclouds are specialist GPU clouds such as CoreWeave, Lambda, Crusoe, Nebius and RunPod; AWS, Azure and Google Cloud cost more for the same GPU but include their full cloud platform. " : ""}${(() => { const best = cloud.filter(t => !(t.missing && t.missing.length)).reduce((a, t) => t.total < a.total ? t : a); return best.total < cp.tco ? `Over ${plural(c.years, "year")}, renting ${best.phrase} costs ${fmt(100 * (1 - best.total / cp.tco))}% less than owning at these prices.` : `Over ${plural(c.years, "year")}, owning costs ${fmt(100 * (1 - cp.tco / best.total))}% less than the cheapest rental shown.`; })()} Cloud prices are on-demand rates from mid-November 2026${cloud.some(t => t.est) ? "; some GPUs have no current public price and are estimates" : ""}. They include power and facility but not storage, data transfer or support plans. Renting fewer hours a day suits training and bursty loads; serving users usually needs ${c.cloudHours < 24 ? "more hours" : "all 24"}.${cloud.some(t => t.api) && cp.avgUtil !== undefined && cp.avgUtil <= 1 ? ` <b>The GPUs are sized for the peak, but your daily volume keeps them about ${cp.avgUtil < 0.01 ? "under 1" : fmt(100 * cp.avgUtil)}% busy on average.</b> Hosted APIs share hardware across many customers, so they cost far less at low utilisation; owning wins as utilisation rises.` : ""}${cp.avgUtil > 1 ? ` <b>Check the inputs: the requests per day add up to more than these GPUs can serve even at full load around the clock,</b> so token-based figures here are not reliable. Raise Total Users or the Concurrency Ratio until the peak covers the daily volume.` : ""}${cloud.some(t => t.api) ? ` API prices are per token for the same open-weight Model at hosted providers (OpenRouter's listing, ${API_DATE}): no hardware, but shared capacity with no latency guarantee, rate limits, data leaving your premises, and providers may serve it at lower precision. Fine-tuned Models need a provider that hosts custom weights, so training is not priced.` : ""}</p>` : ""}
+    <p class="hint" style="margin-top:6px">${cloud.some(t => t.key === "neo") ? "Neoclouds are specialist GPU clouds such as CoreWeave, Lambda, Crusoe, Nebius and RunPod; AWS, Azure and Google Cloud cost more for the same GPU but include their full cloud platform. " : ""}${(() => { const best = cloud.filter(t => !(t.missing && t.missing.length)).reduce((a, t) => t.total < a.total ? t : a); return best.total < cp.tco ? `Over ${plural(c.years, "year")}, renting ${best.phrase} costs ${fmt(100 * (1 - best.total / cp.tco))}% less than owning at these prices.` : `Over ${plural(c.years, "year")}, owning costs ${fmt(100 * (1 - cp.tco / best.total))}% less than the cheapest rental shown.`; })()} Cloud prices are on-demand rates from late December 2026${cloud.some(t => t.est) ? "; some GPUs have no current public price and are estimates" : ""}. They include power and facility but not storage, data transfer or support plans. Renting fewer hours a day suits training and bursty loads; serving users usually needs ${c.cloudHours < 24 ? "more hours" : "all 24"}.${cloud.some(t => t.api) && cp.avgUtil !== undefined && cp.avgUtil <= 1 ? ` <b>The GPUs are sized for the peak, but your daily volume keeps them about ${cp.avgUtil < 0.01 ? "under 1" : fmt(100 * cp.avgUtil)}% busy on average.</b> Hosted APIs share hardware across many customers, so they cost far less at low utilisation; owning wins as utilisation rises.` : ""}${cp.avgUtil > 1 ? ` <b>Check the inputs: the requests per day add up to more than these GPUs can serve even at full load around the clock,</b> so token-based figures here are not reliable. Raise Total Users or the Concurrency Ratio until the peak covers the daily volume.` : ""}${cloud.some(t => t.api) ? ` API prices are per token for the same open-weight Model at hosted providers (OpenRouter's listing, ${API_DATE}): no hardware, but shared capacity with no latency guarantee, rate limits, data leaving your premises, and providers may serve it at lower precision. Fine-tuned Models need a provider that hosts custom weights, so training is not priced.` : ""}</p>` : ""}
     <p class="hint" style="margin-top:10px">Prices change fast and vary widely by deal; replace them with your quotes in the Cost section of the form. Excluded: racks, PDUs, cabling labour, facility and staff, tax, and software unless entered.${cp.perMTok !== null ? " Per million tokens counts the LLM Workloads' daily volume and, for embedding and reranking, the peak rate held at the average load." : ""}</p>
   </div>`;
 }
@@ -3607,7 +3627,7 @@ function renderAssumptions(inp, applied) {
     li.push(`Speed model: generating a token is limited by reading the Model's weights from GPU memory (at ${fmt(K.BW_EFF * 100)}% of the datasheet bandwidth) and by per-request arithmetic (at ${fmt(K.DECODE_COMPUTE_EFF * 100)}% of peak compute); reading the prompt runs at ${fmt(K.PREFILL_COMPUTE_EFF * 100)}% of peak compute and slows generation for the requests sharing the Replica. These percentages were fitted to published vLLM results for one Model on one GPU type (Llama 3.1 8B on H100). The tool also uses each GPU's FP16 compute even at 8-bit Precision, which understates GPUs with FP8 hardware (H100, H200, Blackwell, L40S, L4, MI300X and later); 8-bit results there are conservative.`);
     li.push(`${inp.rps
       ? "The load is the peak request rate you entered plus Headroom. Concurrent Requests follow from it, taking each response to last as long as the Latency Targets allow. Total Users set only the daily and monthly token volume. Every"
-      : "The load is Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, so longer output means fewer new prompts; enter requests per second to hold the rate steady instead. Every"} request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
+      : "The load is sized from users: Concurrent Requests (Total Users × Concurrency Ratio) plus Headroom. Requests are taken to arrive at the rate that keeps that many in flight when each response takes as long as the Latency Targets allow, so longer output means fewer new prompts; enter requests per second to hold the rate steady instead. Every"} request is assumed to match the average Workload Profile. ${inp.cachedPct > 0
       ? `A Cached Prefix of ${fmt(inp.cachedPct, 1)}% of input tokens skips prefill; its KV memory is ${inp.sharedKv ? "held once per Replica, which is valid only if that prefix is common to all requests" : "still reserved per request"}.`
       : "No prefix caching is credited."}`);
     if (!inp.disagg) li.push(`The TTFT target must also hold when ${K.BURST_PROMPTS} prompts arrive together, whatever the output length. That number is assumed, and the prompts are taken to go to different Replicas when there are several. The TTFT shown is the average, not this worst case.`);
@@ -3629,8 +3649,8 @@ function renderAssumptions(inp, applied) {
   if (inp.gpuCount) li.push("With a GPU Count Override the GPU count is yours; the tool reports what that cluster can do and does not check it against Node boundaries beyond rounding up.");
   li.push("Node counts use each GPU's catalog Node shape (or your GPUs per Node), and the Recommended GPU is the one needing the fewest Nodes, then the least power.");
   li.push("Server Node specifications, shared storage and switch counts are rules of thumb for a typical build, not outputs of the speed model.");
-  li.push("Cloud rental compares on-demand GPU-hour rates from mid-November 2026 for the same number of GPUs; it includes power and facility but not storage, data transfer or support plans.");
-  li.push("Costs use catalog prices in USD converted at your rate unless you enter your own server price. Server prices marked as public figures are typical integrated prices reported in late 2026; the rest are estimates. Racks, installation, facility, staff and tax are excluded.");
+  li.push("Cloud rental compares on-demand GPU-hour rates from late December 2026 for the same number of GPUs; it includes power and facility but not storage, data transfer or support plans.");
+  li.push("Costs use catalog prices in USD converted at your rate unless you enter your own server price. Server prices marked as public figures are typical integrated prices reported in December 2026; the rest are estimates. Racks, installation, facility, staff and tax are excluded.");
   li.push("Power is peak draw: GPU TDP plus a fixed per-Node overhead. Cooling, networking and storage are excluded, as is price.");
   if (llm) li.push(`Monthly Token Usage assumes ${K.DAYS_PER_MONTH} days.`);
   const inputs = enc
@@ -3668,7 +3688,9 @@ function render() {
   const many = workloads.length > 1, mixed = many && $("pools").value === "mixed";
   $("fPools").hidden = !many; $("fWgpu").hidden = !mixed; $("fGpu").hidden = mixed;
   const mode = $("mode").value, enc = isEnc(mode), hasInf = !enc && mode !== "train", hasTrain = !enc && mode !== "inf";
-  $("conc").disabled = $("rps").value.trim() !== "";
+  const byRate = $("load").value === "rate";
+  $("fRps").hidden = !byRate; $("rpsWarn").hidden = byRate;
+  $("fConc").hidden = byRate; $("usersHint").hidden = !byRate;
   $("customRow").hidden = $("model").value !== "custom";
   for (const id of ["fsLoad", "fsProfile", "fsLatency", "fPrec"]) $(id).hidden = !hasInf;
   for (const id of ["fsMargin", "fsLayout"]) $(id).hidden = !(hasInf || enc);
@@ -3703,7 +3725,6 @@ function render() {
   </dl>`;
   if (hasInf) {
     $("inWords").textContent = `(${fmt(std.inTok)} ≈ ${fmt(std.inTok * 0.75)} words, ${fmt(std.inTok / 667, 1)} pages)`;
-    $("rpsWarn").hidden = !!std.rps;
     $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b> ${std.rps ? "from" : "≈"} ${rateText(std.rps || std.concurrent / requestSeconds(std))}<br>`
       + `1 request takes <b>${fmt(requestSeconds(std), 1)} s</b> at the Latency Targets: ${fmt(std.ttftTarget, 2)} s to the first token + ${fmt(std.outTok)} output tokens × ${ms(std.tpotTarget)}`;
     $("derivedCtx").innerHTML = `Context length per request: <b>${fmt(std.inTok + std.outTok)}</b> tokens`;
@@ -3866,6 +3887,8 @@ function loadHash() {
   for (let i = 0; i < n; i++) {
     const pre = i ? i + "." : "", v = Object.assign({}, DEFAULTS);
     for (const id of WL_FIELDS) if (p.has(pre + id)) v[id] = p.get(pre + id);
+    // Links from before the load could be entered two ways: a rate if they carry one, otherwise users and ratio.
+    if (!p.has(pre + "load") && [...p.keys()].length) { if (!p.has(pre + "rps")) v.rps = ""; v.load = String(v.rps).trim() ? "rate" : "users"; }
     const ids = known(p.get(pre + "opt"));
     if (!i) for (const id of ids) if (CLUSTER_OPTS.has(id)) selected.add(id);
     workloads.push({ v, opts: ids.filter(id => !CLUSTER_OPTS.has(id)) });
@@ -3913,9 +3936,20 @@ $("wlAdd").addEventListener("click", () => {
   $("model").focus();
 });
 
+/* Switching to requests per second with none entered starts from the rate that the users and
+ * ratio imply now, rounded down so that it never adds a Concurrent Request. */
+function impliedRate() {
+  const n = id => parseFloat($(id).value);
+  const c = Math.max(1, Math.ceil(n("users") * n("conc") / 100 - 1e-9)), rate = c / (n("ttft") + n("out") * n("tpot") / 1000);
+  if (!isFinite(rate) || rate <= 0) return "";
+  const digits = Math.max(3, Math.ceil(Math.log10(c)) + 1), unit = Math.pow(10, Math.floor(Math.log10(rate)) - digits);
+  return +(Math.floor(rate / unit) * unit).toPrecision(digits + 1);
+}
+
 let lastFx = 1;
 $("form").addEventListener("input", e => {
   if (e.target.id === "preset") applyPreset();
+  if (e.target.id === "load" && $("load").value === "rate" && !$("rps").value.trim()) $("rps").value = impliedRate();
   // Money entered in your currency follows a change of exchange rate.
   if (e.target.id === "fx") {
     const nf = parseFloat($("fx").value);

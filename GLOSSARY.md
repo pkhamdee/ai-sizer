@@ -35,7 +35,7 @@ The number of requests being generated at the same instant; Total Users × Concu
 _Avoid_: Concurrent users, active users, sessions
 
 **Request Rate**:
-Requests arriving per second at peak. Optional for LLM inference, where it replaces the Concurrency Ratio and stays fixed when output length changes; required for an Encoder Workload.
+Requests arriving per second at peak. The default way to enter the load of LLM inference, where it stays fixed when output length changes (the other way is Total Users × Concurrency Ratio); always used for an Encoder Workload.
 _Avoid_: QPS, throughput, traffic
 
 **Workload Profile**:
