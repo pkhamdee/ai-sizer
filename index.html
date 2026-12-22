@@ -3702,9 +3702,8 @@ function render() {
   </dl>`;
   if (hasInf) {
     $("inWords").textContent = `(${fmt(std.inTok)} ≈ ${fmt(std.inTok * 0.75)} words, ${fmt(std.inTok / 667, 1)} pages)`;
-    $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b>${std.rps
-      ? ` = ${rateText(std.rps)} × ${sec(requestSeconds(std))} per response at the Latency Targets`
-      : ` ≈ ${rateText(std.concurrent / requestSeconds(std))} at the Latency Targets`}`;
+    $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b> ${std.rps ? "from" : "≈"} ${rateText(std.rps || std.concurrent / requestSeconds(std))}<br>`
+      + `1 request takes <b>${fmt(requestSeconds(std), 1)} s</b> at the Latency Targets: ${fmt(std.ttftTarget, 2)} s to the first token + ${fmt(std.outTok)} output tokens × ${ms(std.tpotTarget)}`;
     $("derivedCtx").innerHTML = `Context length per request: <b>${fmt(std.inTok + std.outTok)}</b> tokens`;
     $("tpotHint").textContent = `${ms(std.tpotTarget)} per token ≈ ${fmt(1 / std.tpotTarget, 1)} tokens/s per user.`;
   }
