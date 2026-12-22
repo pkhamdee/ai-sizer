@@ -463,6 +463,7 @@ h3.optgroup + .opt { border-top: 0; }
         <p class="hint">If you know the peak request rate, enter it: it replaces the Concurrency Ratio, and longer output then raises Concurrent Requests.</p>
       </div>
       <div class="derived" id="derivedLoad"></div>
+      <div class="note warn" id="rpsWarn" hidden><b>Requests per second is blank.</b> Longer output then counts as less traffic, so the GPU count can drop. To compare output lengths, enter the same requests per second for each.</div>
     </fieldset>
 
     <fieldset id="fsProfile">
@@ -3702,6 +3703,7 @@ function render() {
   </dl>`;
   if (hasInf) {
     $("inWords").textContent = `(${fmt(std.inTok)} ≈ ${fmt(std.inTok * 0.75)} words, ${fmt(std.inTok / 667, 1)} pages)`;
+    $("rpsWarn").hidden = !!std.rps;
     $("derivedLoad").innerHTML = `Concurrent Requests: <b>${fmt(std.concurrent)}</b> ${std.rps ? "from" : "≈"} ${rateText(std.rps || std.concurrent / requestSeconds(std))}<br>`
       + `1 request takes <b>${fmt(requestSeconds(std), 1)} s</b> at the Latency Targets: ${fmt(std.ttftTarget, 2)} s to the first token + ${fmt(std.outTok)} output tokens × ${ms(std.tpotTarget)}`;
     $("derivedCtx").innerHTML = `Context length per request: <b>${fmt(std.inTok + std.outTok)}</b> tokens`;
